@@ -8,6 +8,9 @@ import time
 import asyncio
 import logging
 import struct
+import hashlib
+import hmac
+import threading
 import re
 from typing import Tuple, Optional, List, Dict, Any
 
@@ -456,21 +459,140 @@ async def create_jwt(uid: str, password: str,
 #  ROUTE — chỉ /token
 # ══════════════════════════════════════════════════════════════════════════════
 
-@app.route("/token", methods=["GET"])
+# ══════════════════════════════════════════════════════════════════════════════
+#  ANTI-SPAM: cache, gộp request trùng, rate limit, API key (bộ nhớ trong)
+# ══════════════════════════════════════════════════════════════════════════════
+
+API_KEY          = os.environ.get("API_KEY", "").strip()
+TOKEN_CACHE_TTL  = float(os.environ.get("TOKEN_CACHE_TTL", 3600))
+RATE_LIMIT       = int(os.environ.get("RATE_LIMIT", 10))          # request / cửa sổ / IP
+RATE_WINDOW      = float(os.environ.get("RATE_WINDOW", 60))
+UID_RATE_LIMIT   = int(os.environ.get("UID_RATE_LIMIT", 5))       # lần gọi upstream / cửa sổ / uid
+DEFAULT_BACKOFF  = float(os.environ.get("UPSTREAM_BACKOFF", 60))
+
+_lock = threading.Lock()
+_cache: Dict[str, Tuple[float, Dict]] = {}       # key -> (hết hạn, kết quả)
+_inflight: Dict[str, "_Flight"] = {}             # key -> lần login đang chạy
+_hits: Dict[str, List[float]] = {}               # "ip:..."/"uid:..." -> mốc thời gian
+_blocked_until = 0.0                             # backoff khi upstream rate limit
+
+
+class _Flight:
+    def __init__(self):
+        self.event = threading.Event()
+        self.result: Optional[Dict] = None
+        self.error: Optional[Exception] = None
+
+
+def _cache_key(uid: str, password: str) -> str:
+    return hashlib.sha256(f"{uid}\0{password}".encode()).hexdigest()
+
+
+def _rate_ok(bucket: str, limit: int) -> Tuple[bool, float]:
+    """Cửa sổ trượt. Trả (được phép, số giây phải chờ)."""
+    now = time.time()
+    with _lock:
+        if len(_hits) > 10000:  # dọn bớt để không phình bộ nhớ
+            for k in [k for k, v in _hits.items() if not v or now - v[-1] > RATE_WINDOW]:
+                _hits.pop(k, None)
+        q = [t for t in _hits.get(bucket, []) if now - t < RATE_WINDOW]
+        if len(q) >= limit:
+            _hits[bucket] = q
+            return False, max(1.0, RATE_WINDOW - (now - q[0]))
+        q.append(now)
+        _hits[bucket] = q
+        return True, 0.0
+
+
+def _too_many(wait: float, msg: str):
+    resp = jsonify({"success": False, "error": msg, "retry_after": int(wait)})
+    resp.status_code = 429
+    resp.headers["Retry-After"] = str(int(wait))
+    return resp
+
+
+def _client_ip() -> str:
+    fwd = request.headers.get("X-Forwarded-For", "")
+    return fwd.split(",")[0].strip() if fwd else (request.remote_addr or "?")
+
+
+def _fetch_token(uid: str, password: str) -> Dict:
+    """Gọi upstream, có cache + gộp request trùng + backoff."""
+    global _blocked_until
+    key = _cache_key(uid, password)
+    now = time.time()
+    with _lock:
+        hit = _cache.get(key)
+        if hit and hit[0] > now:
+            return {**hit[1], "cached": True}
+        flight = _inflight.get(key)
+        leader = flight is None
+        if leader:
+            if _blocked_until > now:
+                raise OAuthRateLimitError("Upstream đang giới hạn, thử lại sau",
+                                          _blocked_until - now)
+            flight = _inflight[key] = _Flight()
+    if not leader:
+        flight.event.wait(timeout=OAUTH_HTTP_TIMEOUT + JWT_HTTP_TIMEOUT + 5)
+        if flight.error:
+            raise flight.error
+        if flight.result is None:
+            raise ValueError("Hết thời gian chờ request trùng")
+        return {**flight.result, "cached": True}
+
+    try:
+        ok, wait = _rate_ok(f"uid:{uid}", UID_RATE_LIMIT)
+        if not ok:
+            raise OAuthRateLimitError("Uid này gọi quá nhiều lần", wait)
+        try:
+            token, region, server_url = asyncio.run(create_jwt(uid, password))
+        except OAuthRateLimitError as e:  # upstream 429 → nhớ backoff
+            e.retry_after = e.retry_after or DEFAULT_BACKOFF
+            with _lock:
+                _blocked_until = time.time() + e.retry_after
+            raise
+        result = {"token": token, "region": region, "server_url": server_url}
+        with _lock:
+            if len(_cache) > 5000:
+                for k in [k for k, v in _cache.items() if v[0] <= time.time()]:
+                    _cache.pop(k, None)
+            _cache[key] = (time.time() + TOKEN_CACHE_TTL, result)
+        flight.result = result
+        return {**result, "cached": False}
+    except Exception as e:
+        flight.error = e
+        raise
+    finally:
+        with _lock:
+            _inflight.pop(key, None)
+        flight.event.set()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  ROUTE — chỉ /token
+# ══════════════════════════════════════════════════════════════════════════════
+
+@app.route("/token", methods=["GET", "POST"])
 def get_token():
-    uid = request.args.get("uid", "").strip()
-    password = request.args.get("password", "").strip()
+    if API_KEY:
+        sent = request.headers.get("X-API-Key", "") or request.args.get("api_key", "")
+        if not hmac.compare_digest(sent, API_KEY):
+            return jsonify({"success": False, "error": "API key không hợp lệ"}), 401
+
+    ok, wait = _rate_ok(f"ip:{_client_ip()}", RATE_LIMIT)
+    if not ok:
+        return _too_many(wait, "Quá nhiều request, thử lại sau")
+
+    src = (request.get_json(silent=True) or {}) if request.method == "POST" else request.args
+    uid = str(src.get("uid", "")).strip()
+    password = str(src.get("password", "")).strip()
     if not uid or not password:
         return jsonify({"error": "uid và password là bắt buộc"}), 400
     try:
-        token, region, server_url = asyncio.run(create_jwt(uid, password))
-        return jsonify({
-            "success": True,
-            "token": token,
-            "region": region,
-            "server_url": server_url,
-            "uid": uid,
-        })
+        r = _fetch_token(uid, password)
+        return jsonify({"success": True, "uid": uid, **r})
+    except OAuthRateLimitError as e:
+        return _too_many(e.retry_after or DEFAULT_BACKOFF, str(e))
     except ValueError as e:
         return jsonify({"success": False, "error": str(e)}), 401
     except Exception as e:
